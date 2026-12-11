@@ -30,7 +30,9 @@ type VideoPlayerPageProps = {
 
 export default function VideoPlayerPage({ video, isAuthenticated, onBack }: VideoPlayerPageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const fallbackToMp4Ref = useRef<(() => boolean) | null>(null);
   const hasCountedRef = useRef(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [incrementView] = useIncrementVideoViewMutation();
   const [likeVideo] = useLikeVideoMutation();
   const [unlikeVideo] = useUnlikeVideoMutation();
@@ -80,25 +82,72 @@ export default function VideoPlayerPage({ video, isAuthenticated, onBack }: Vide
     const element = videoRef.current;
     if (!element) return;
 
-    if (video.hlsUrl) {
-      if (element.canPlayType("application/vnd.apple.mpegurl")) {
-        element.src = video.hlsUrl;
-        return;
+    const resolveMediaUrl = (url: string) =>
+      new URL(url, import.meta.env.VITE_API_BASE_URL || window.location.origin).href;
+    const hlsUrl = video.hlsUrl ? resolveMediaUrl(video.hlsUrl) : undefined;
+    const videoUrl = video.videoUrl ? resolveMediaUrl(video.videoUrl) : undefined;
+    let hls: Hls | undefined;
+    let hlsDestroyed = false;
+    let fallbackAttempted = false;
+    const destroyHls = () => {
+      if (!hls || hlsDestroyed) return;
+      hlsDestroyed = true;
+      hls.destroy();
+    };
+    const fallbackToMp4 = () => {
+      if (fallbackAttempted || !videoUrl) return false;
+      fallbackAttempted = true;
+      destroyHls();
+      element.src = videoUrl;
+      element.load();
+      setPlaybackError(null);
+      return true;
+    };
+    const clearFallback = () => {
+      if (fallbackToMp4Ref.current === fallbackToMp4) {
+        fallbackToMp4Ref.current = null;
       }
+    };
 
-      if (Hls.isSupported()) {
-        const hls = new Hls();
-        hls.loadSource(video.hlsUrl);
+    setPlaybackError(null);
+    fallbackToMp4Ref.current = null;
+    element.removeAttribute("src");
+    element.load();
+
+    if (hlsUrl) {
+      if (element.canPlayType("application/vnd.apple.mpegurl")) {
+        fallbackToMp4Ref.current = fallbackToMp4;
+        element.src = hlsUrl;
+        return () => {
+          clearFallback();
+          element.removeAttribute("src");
+        };
+      } else if (Hls.isSupported()) {
+        hls = new Hls();
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return;
+          if (!fallbackToMp4()) {
+            setPlaybackError("This video stream could not be played.");
+          }
+        });
+        fallbackToMp4Ref.current = fallbackToMp4;
+        hls.loadSource(hlsUrl);
         hls.attachMedia(element);
         return () => {
-          hls.destroy();
+          clearFallback();
+          destroyHls();
+          element.removeAttribute("src");
         };
       }
     }
 
-    if (video.videoUrl) {
-      element.src = video.videoUrl;
+    if (videoUrl) {
+      element.src = videoUrl;
+    } else {
+      setPlaybackError("No playable video source is available.");
     }
+
+    return () => element.removeAttribute("src");
   }, [video.hlsUrl, video.videoUrl]);
 
   useEffect(() => {
@@ -320,12 +369,22 @@ export default function VideoPlayerPage({ video, isAuthenticated, onBack }: Vide
                 poster={video.thumbnailUrl}
                 controls
                 playsInline
+                onError={() => {
+                  if (fallbackToMp4Ref.current?.()) return;
+                  setPlaybackError("This video could not be played. Its source may be unavailable or unsupported.");
+                }}
                 onPlay={() => {
+                  setPlaybackError(null);
                   if (hasCountedRef.current) return;
                   hasCountedRef.current = true;
                   incrementView(video.id);
                 }}
               />
+              {playbackError ? (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/70 p-4 text-center text-sm text-white">
+                  {playbackError}
+                </div>
+              ) : null}
               {!video.hlsUrl && !video.videoUrl ? (
                 <div className="absolute text-sm text-muted-foreground">Streaming unavailable</div>
               ) : null}
